@@ -11,8 +11,15 @@ use crate::{
         entity::{
             Entity, EntityInfo, GrenadeInfo, planted_c4::PlantedC4, player::Player, weapon::Weapon,
         },
-        features::{aimbot::Aimbot, esp_toggle::EspToggle, rcs::Recoil, triggerbot::Triggerbot},
+        features::{
+            aimbot::Aimbot,
+            esp_toggle::EspToggle,
+            grenade_pred::{self, GrenadeType},
+            rcs::Recoil,
+            triggerbot::Triggerbot,
+        },
         input::Input,
+        key_codes::KeyCode,
         offsets::Offsets,
         target::Target,
     },
@@ -25,7 +32,7 @@ use crate::{
 
 pub mod bones;
 pub mod entity;
-mod features;
+pub mod features;
 mod find_offsets;
 mod input;
 pub mod key_codes;
@@ -126,6 +133,8 @@ impl Game for CS2 {
         data.players.clear();
         data.friendlies.clear();
         data.entities.clear();
+        data.local_grenade_prediction_path.clear();
+        data.local_grenade_prediction_landing = None;
 
         let sdl_window = self.process.read::<u64>(self.offsets.direct.sdl_window);
         if sdl_window == 0 {
@@ -142,29 +151,69 @@ impl Game for CS2 {
         let Some(local_player) = Player::local_player(self) else {
             data.weapon = Weapon::default();
             data.in_game = false;
+            data.penetrable_wall_ahead = false;
+            data.penetrable_wall_distance = 0.0;
+            data.penetrable_wall_penetration_depth = 0.0;
+            data.penetrable_wall_position = Vec3::ZERO;
+            data.local_grenade_prediction_path.clear();
+            data.local_grenade_prediction_landing = None;
             return;
         };
         let local_team = local_player.team(self);
         if local_team != TEAM_T && local_team != TEAM_CT {
             data.weapon = Weapon::default();
             data.in_game = false;
+            data.penetrable_wall_ahead = false;
+            data.penetrable_wall_distance = 0.0;
+            data.penetrable_wall_penetration_depth = 0.0;
+            data.penetrable_wall_position = Vec3::ZERO;
+            data.local_grenade_prediction_path.clear();
+            data.local_grenade_prediction_landing = None;
             return;
         }
 
         for player in &self.players {
+            let head = player.bone_position(self, Bones::Head.u64());
+            let bones = player.all_bones(self);
+            let spine3 = *bones.get(&Bones::Spine3).unwrap_or(&head);
+            let hip = *bones.get(&Bones::Hip).unwrap_or(&head);
+
+            let (skeleton_hittable, debug_bvh_los, debug_bvh_penetrate) = if let Some(bvh) = &self.bvh {
+                let eye = local_player.eye_position(self);
+                let max_thickness = config.hud.wall_penetration_max_thickness;
+                
+                let los_to_head = bvh.has_line_of_sight(eye, head);
+                let los_to_spine = bvh.has_line_of_sight(eye, spine3);
+                let los_to_hip = bvh.has_line_of_sight(eye, hip);
+                let debug_los = los_to_head || los_to_spine || los_to_hip;
+                
+                // PEN: check if trace_penetration finds a penetrable path to each bone
+                let penet_to_head = bvh.trace_penetration(eye, head, max_thickness).map_or(false, |t| t.penetrable);
+                let penet_to_spine = bvh.trace_penetration(eye, spine3, max_thickness).map_or(false, |t| t.penetrable);
+                let penet_to_hip = bvh.trace_penetration(eye, hip, max_thickness).map_or(false, |t| t.penetrable);
+                let debug_penet = penet_to_head || penet_to_spine || penet_to_hip;
+                
+                (debug_los || debug_penet, debug_los, debug_penet)
+            } else {
+                (player.visible(self, &local_player), false, false)
+            };
+
             let player_data = PlayerData {
                 steam_id: player.steam_id(self),
                 health: player.health(self),
                 armor: player.armor(self),
                 position: player.position(self),
-                head: player.bone_position(self, Bones::Head.u64()),
+                head,
                 name: player.name(self),
                 weapon: player.weapon(self),
-                bones: player.all_bones(self),
+                bones,
                 has_defuser: player.has_defuser(self),
                 has_helmet: player.has_helmet(self),
                 has_bomb: player.has_bomb(self),
                 visible: player.visible(self, &local_player),
+                skeleton_hittable,
+                debug_bvh_los,
+                debug_bvh_penetrate,
                 color: player.color(self),
                 rotation: player.rotation(self),
                 sound: player.is_making_sound(self),
@@ -190,6 +239,9 @@ impl Game for CS2 {
             has_helmet: local_player.has_helmet(self),
             has_bomb: local_player.has_bomb(self),
             visible: true,
+            skeleton_hittable: true,
+            debug_bvh_los: true,
+            debug_bvh_penetrate: true,
             color: local_player.color(self),
             rotation: local_player.rotation(self),
             sound: None,
@@ -238,6 +290,47 @@ impl Game for CS2 {
         data.view_matrix = self.process.read::<Mat4>(self.offsets.direct.view_matrix);
         data.view_angles = local_player.view_angles(self);
 
+        if config.hud.wall_penetration_visualizer {
+            if let Some(bvh) = &self.bvh {
+                let eye = local_player.eye_position(self);
+                let pitch = data.view_angles.x.to_radians();
+                let yaw = data.view_angles.y.to_radians();
+                let forward = Vec3::new(
+                    pitch.cos() * yaw.cos(),
+                    pitch.cos() * yaw.sin(),
+                    -pitch.sin(),
+                )
+                .normalize_or_zero();
+                let end = eye + forward * config.hud.wall_penetration_max_distance;
+
+                if let Some(trace) = bvh.trace_penetration(
+                    eye,
+                    end,
+                    config.hud.wall_penetration_max_thickness,
+                ) {
+                    data.penetrable_wall_ahead = trace.penetrable;
+                    data.penetrable_wall_distance = trace.first_hit.distance;
+                    data.penetrable_wall_penetration_depth = trace.penetration_depth;
+                    data.penetrable_wall_position = trace.first_hit.position;
+                } else {
+                    data.penetrable_wall_ahead = false;
+                    data.penetrable_wall_distance = 0.0;
+                    data.penetrable_wall_penetration_depth = 0.0;
+                    data.penetrable_wall_position = Vec3::ZERO;
+                }
+            } else {
+                data.penetrable_wall_ahead = false;
+                data.penetrable_wall_distance = 0.0;
+                data.penetrable_wall_penetration_depth = 0.0;
+                data.penetrable_wall_position = Vec3::ZERO;
+            }
+        } else {
+            data.penetrable_wall_ahead = false;
+            data.penetrable_wall_distance = 0.0;
+            data.penetrable_wall_penetration_depth = 0.0;
+            data.penetrable_wall_position = Vec3::ZERO;
+        }
+
         if let Some(bomb) = &self.planted_c4 {
             data.bomb.planted = bomb.is_planted(self);
             data.bomb.timer = bomb.time_to_explosion(self);
@@ -247,10 +340,76 @@ impl Game for CS2 {
         } else {
             data.bomb.planted = false;
         }
+
+        if let (Some(bvh), Some(grenade_type)) = (&self.bvh, self.current_grenade_type()) {
+            let player_velocity = local_player.velocity(self);
+
+            let mut pitch_deg = data.view_angles.x;
+            let yaw_deg = data.view_angles.y;
+
+            // Match common CS grenade throw pitch adjustment.
+            pitch_deg -= (90.0 - pitch_deg.abs()) * 10.0 / 90.0;
+
+            let pitch = pitch_deg.to_radians();
+            let yaw = yaw_deg.to_radians();
+            let forward = Vec3::new(
+                pitch.cos() * yaw.cos(),
+                pitch.cos() * yaw.sin(),
+                -pitch.sin(),
+            )
+            .normalize_or_zero();
+
+            let throw_strength = self.current_throw_strength();
+
+            // CS-like throw speed baseline and player velocity carry-over.
+            const BASE_THROW_SPEED: f32 = 750.0;
+            const THROW_SPEED_SCALE: f32 = 0.9;
+            const PLAYER_VELOCITY_INHERITANCE: f32 = 1.25;
+
+            let throw_speed = BASE_THROW_SPEED * THROW_SPEED_SCALE * throw_strength;
+
+            // Spawn a bit in front of eye to avoid immediate self-collision.
+            let throw_position = local_player.eye_position(self) + forward * 16.0;
+            let throw_velocity =
+                forward * throw_speed + player_velocity * PLAYER_VELOCITY_INHERITANCE;
+
+            let trajectory =
+                grenade_pred::predict_grenade_path(throw_position, throw_velocity, grenade_type, bvh);
+
+            data.local_grenade_prediction_landing = Some(trajectory.landing_position);
+            data.local_grenade_prediction_path = trajectory.path;
+        }
     }
 }
 
 impl CS2 {
+    fn current_throw_strength(&self) -> f32 {
+        let left = self.input.is_key_pressed(KeyCode::MouseLeft);
+        let right = self.input.is_key_pressed(KeyCode::MouseRight);
+
+        if left && right {
+            0.5 // drop/medium throw
+        } else if right {
+            0.3 // lob throw
+        } else {
+            1.0 // regular throw (default preview)
+        }
+    }
+
+    fn current_grenade_type(&self) -> Option<GrenadeType> {
+        use crate::cs2::entity::weapon::Weapon;
+
+        match self.weapon {
+            Weapon::Flashbang => Some(GrenadeType::Flashbang),
+            Weapon::HeGrenade => Some(GrenadeType::HeGrenade),
+            Weapon::Smoke => Some(GrenadeType::Smoke),
+            Weapon::Molotov => Some(GrenadeType::Molotov),
+            Weapon::Incendiary => Some(GrenadeType::Incendiary),
+            Weapon::Decoy => Some(GrenadeType::Decoy),
+            _ => None,
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             is_valid: false,
@@ -359,5 +518,66 @@ impl CS2 {
                 self.current_bvh = current_map;
             }
         }
+    }
+
+    /// Predict where a grenade entity will land
+    pub fn predict_grenade_landing(
+        &self,
+        entity: u64,
+        grenade_type: features::grenade_pred::GrenadeType,
+    ) -> Option<Vec3> {
+        let Some(bvh) = &self.bvh else {
+            return None;
+        };
+
+        let position = Player::entity(entity).position(self);
+        let velocity = self.process.read::<Vec3>(entity + self.offsets.pawn.velocity);
+
+        Some(features::grenade_pred::predict_grenade_path_fast(
+            position,
+            velocity,
+            grenade_type,
+            bvh,
+        ))
+    }
+
+    /// Predict full grenade trajectory including bounces and path
+    pub fn predict_grenade_trajectory(
+        &self,
+        entity: u64,
+        grenade_type: features::grenade_pred::GrenadeType,
+    ) -> Option<features::grenade_pred::GrenadeTrajectory> {
+        let Some(bvh) = &self.bvh else {
+            return None;
+        };
+
+        let position = Player::entity(entity).position(self);
+        let velocity = self.process.read::<Vec3>(entity + self.offsets.pawn.velocity);
+
+        Some(features::grenade_pred::predict_grenade_path(
+            position,
+            velocity,
+            grenade_type,
+            bvh,
+        ))
+    }
+
+    /// Predict where a manually thrown grenade from a position with velocity will land
+    pub fn predict_manual_grenade_throw(
+        &self,
+        start_position: Vec3,
+        initial_velocity: Vec3,
+        grenade_type: features::grenade_pred::GrenadeType,
+    ) -> Option<Vec3> {
+        let Some(bvh) = &self.bvh else {
+            return None;
+        };
+
+        Some(features::grenade_pred::predict_grenade_path_fast(
+            start_position,
+            initial_velocity,
+            grenade_type,
+            bvh,
+        ))
     }
 }

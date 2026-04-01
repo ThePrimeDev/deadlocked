@@ -59,6 +59,7 @@ impl InfernoInfo {
             entity: self.entity,
             position: self.position,
             name: "Inferno",
+            landing_position: None,
         }
     }
 }

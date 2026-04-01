@@ -26,6 +26,14 @@ impl App {
                     if color_picker(ui, "Crosshair Color", &mut self.config.hud.crosshair_color) {
                         self.send_config();
                     }
+
+                    if color_picker(
+                        ui,
+                        "Wall Penetration Color",
+                        &mut self.config.hud.wall_penetration_color,
+                    ) {
+                        self.send_config();
+                    }
                 });
 
                 ui.collapsing("Grenade Trails", |ui| {
@@ -116,6 +124,46 @@ impl App {
             {
                 self.send_config();
             }
+
+            if ui
+                .checkbox(
+                    &mut self.config.hud.wall_penetration_visualizer,
+                    "Penetrable Wall Visualizer",
+                )
+                .changed()
+            {
+                self.send_config();
+            }
+
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        DragValue::new(&mut self.config.hud.wall_penetration_max_distance)
+                            .range(100.0..=5000.0)
+                            .speed(10.0)
+                            .max_decimals(0),
+                    )
+                    .changed()
+                {
+                    self.send_config();
+                }
+                ui.label("Wall Penetration Max Distance");
+            });
+
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        DragValue::new(&mut self.config.hud.wall_penetration_max_thickness)
+                            .range(1.0..=128.0)
+                            .speed(0.5)
+                            .max_decimals(1),
+                    )
+                    .changed()
+                {
+                    self.send_config();
+                }
+                ui.label("Wall Penetration Max Thickness");
+            });
         });
     }
 

@@ -34,6 +34,12 @@ pub struct Data {
     pub aimbot_active: bool,
     pub triggerbot_active: bool,
     pub esp_active: bool,
+    pub penetrable_wall_ahead: bool,
+    pub penetrable_wall_distance: f32,
+    pub penetrable_wall_penetration_depth: f32,
+    pub penetrable_wall_position: Vec3,
+    pub local_grenade_prediction_path: Vec<Vec3>,
+    pub local_grenade_prediction_landing: Option<Vec3>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -50,6 +56,9 @@ pub struct PlayerData {
     pub has_helmet: bool,
     pub has_bomb: bool,
     pub visible: bool,
+    pub skeleton_hittable: bool,
+    pub debug_bvh_los: bool,
+    pub debug_bvh_penetrate: bool,
     pub color: i32,
     pub rotation: f32,
     pub sound: Option<SoundType>,

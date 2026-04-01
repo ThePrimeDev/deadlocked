@@ -26,6 +26,10 @@ impl App {
 
         self.player_box(painter, player, data, sound_alpha);
         self.skeleton(painter, player, data, sound_alpha);
+        
+        if self.config.hud.debug {
+            self.draw_player_debug_info(painter, player, data);
+        }
     }
 
     fn player_sound_alpha(
@@ -257,6 +261,11 @@ impl App {
             }
             DrawMode::Color => self.config.player.skeleton_color,
         };
+
+        if !player.skeleton_hittable {
+            color = self.config.player.box_invisible_color;
+        }
+
         if let Some(alpha) = alpha {
             color = Self::alpha(color, alpha);
         }
@@ -301,6 +310,21 @@ impl App {
         let height = spine.y - neck.y;
         let pos = pos2(neck.x - (spine.x - neck.x) / 2.0, neck.y - height / 2.0);
         painter.circle_stroke(pos, height / 2.0, stroke);
+    }
+
+    fn draw_player_debug_info(&self, painter: &Painter, player: &PlayerData, data: &Data) {
+        let head_screen = match world_to_screen(&player.head, data) {
+            Some(pos) => pos,
+            None => return,
+        };
+
+        let los_color = if player.debug_bvh_los { Color32::GREEN } else { Color32::RED };
+        let penet_color = if player.debug_bvh_penetrate { Color32::GREEN } else { Color32::RED };
+        let vis_color = if player.visible { Color32::GREEN } else { Color32::RED };
+
+        self.text(painter, "LOS", pos2(head_screen.x - 32.0, head_screen.y - 24.0), Align2::CENTER_BOTTOM, Some(los_color));
+        self.text(painter, "PEN", pos2(head_screen.x, head_screen.y - 24.0), Align2::CENTER_BOTTOM, Some(penet_color));
+        self.text(painter, "VIS", pos2(head_screen.x + 32.0, head_screen.y - 24.0), Align2::CENTER_BOTTOM, Some(vis_color));
     }
 
     pub fn update_player_sounds(&mut self) {

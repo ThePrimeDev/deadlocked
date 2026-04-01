@@ -10,9 +10,12 @@ use bytemuck::AnyBitPattern;
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use utils::log;
 
-use crate::parser::bvh::{Bvh, Triangle};
+use crate::parser::bvh::{Bvh, PenetrationClass, Triangle};
 
 pub mod bvh;
+pub mod validation;
+pub mod metrics;
+pub mod config;
 
 pub fn parse_maps(mut force_reparse: bool, use_system_binary: bool) {
     let source2viewer = exe_path().join("source2viewer/Source2Viewer-CLI");
@@ -222,9 +225,10 @@ fn parse_map(map: &str, maps_dir: &Path, force_reparse: bool) {
         let Some(Attribute::String(material)) = material_element.attributes.get("mtlName") else {
             continue;
         };
-        if !material.starts_with('$') {
+        if material.trim().is_empty() {
             continue;
         }
+        let penetration = classify_material(material);
 
         let Some(vertex_element) = elements.get("DmeVertexData_bind") else {
             continue;
@@ -258,14 +262,14 @@ fn parse_map(map: &str, maps_dir: &Path, force_reparse: bool) {
                 let v1 = vertices[face[0] as usize];
                 let v2 = vertices[face[1] as usize];
                 let v3 = vertices[face[2] as usize];
-                let triangle = Triangle::new(v1, v2, v3);
+                let triangle = Triangle::with_penetration(v1, v2, v3, penetration);
                 map_bvh.insert(triangle);
             } else {
                 for i in 1..face.len() - 1 {
                     let v1 = vertices[face[0] as usize];
                     let v2 = vertices[face[i] as usize];
                     let v3 = vertices[face[i + 1] as usize];
-                    let triangle = Triangle::new(v1, v2, v3);
+                    let triangle = Triangle::with_penetration(v1, v2, v3, penetration);
                     map_bvh.insert(triangle);
                 }
             }
@@ -281,6 +285,64 @@ fn parse_map(map: &str, maps_dir: &Path, force_reparse: bool) {
     };
     map_bvh.save(&mut bvh_file);
     log::info!("parsed bvh for {map_name}");
+}
+
+fn classify_material(material: &str) -> PenetrationClass {
+    let original = material.to_string();
+    let material = material.trim_start_matches('$').to_ascii_lowercase();
+    let material = material.as_str();
+
+    const DOOR_HINTS: [&str; 8] = [
+        "door", "shutter", "gate", "hatch", "garage", "slat", "slats", "panel",
+    ];
+    if DOOR_HINTS.iter().any(|hint| material.contains(hint)) {
+        log::debug!("classified {} as penetrable (door heuristic)", original);
+        return PenetrationClass::Penetrable;
+    }
+
+    const PENETRABLE_HINTS: [&str; 25] = [
+        "glass",
+        "window",
+        "wood",
+        "plywood",
+        "timber",
+        "plank",
+        "board",
+        "cardboard",
+        "drywall",
+        "plaster",
+        "grate",
+        "mesh",
+        "chainlink",
+        "chain",
+        "vent",
+        "fence",
+        "wire",
+        "sheet",
+        "thin",
+        "paper",
+        "cloth",
+        "curtain",
+        "tarp",
+        "plastic",
+        "foliage",
+    ];
+    if PENETRABLE_HINTS.iter().any(|hint| material.contains(hint)) {
+        log::debug!("classified {} as penetrable", original);
+        return PenetrationClass::Penetrable;
+    }
+
+    const SOLID_HINTS: [&str; 11] = [
+        "concrete", "brick", "stone", "rock", "steel", "metal", "ground", "tile", "sand",
+        "wall", "solid",
+    ];
+    if SOLID_HINTS.iter().any(|hint| material.contains(hint)) {
+        log::debug!("classified {} as solid", original);
+        return PenetrationClass::Solid;
+    }
+
+    log::debug!("classified {} as unknown (will treat as solid)", original);
+    PenetrationClass::Unknown
 }
 
 #[derive(PartialEq)]
@@ -590,4 +652,32 @@ pub fn load_map(map_name: &str) -> Option<Bvh> {
     }
     let mut bvh_file = File::open(&bvh_path).ok()?;
     Bvh::load(&mut bvh_file)
+}
+
+pub fn validate_loaded_map(map_name: &str, bvh: &Bvh) {
+    let result = validation::validate_map(map_name, bvh);
+    if result.is_passing() {
+        log::info!(
+            "penetration validation for {} PASSED ({}/{})",
+            map_name,
+            result.passed,
+            result.total
+        );
+    } else {
+        log::warn!(
+            "penetration validation for {} FAILED ({}/{})",
+            map_name,
+            result.passed,
+            result.total
+        );
+        for failure in &result.failed {
+            log::debug!(
+                "  {}: expected penetrable={}, got={} @ {:.0}u",
+                failure.description,
+                failure.expected,
+                failure.got,
+                failure.distance
+            );
+        }
+    }
 }

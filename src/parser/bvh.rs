@@ -77,11 +77,22 @@ pub struct Triangle {
     pub v0: Vec3,
     pub v1: Vec3,
     pub v2: Vec3,
+    penetration: PenetrationClass,
 }
 
 impl Triangle {
+    #[allow(unused)]
     pub fn new(v0: Vec3, v1: Vec3, v2: Vec3) -> Self {
-        Self { v0, v1, v2 }
+        Self::with_penetration(v0, v1, v2, PenetrationClass::Solid)
+    }
+
+    pub fn with_penetration(v0: Vec3, v1: Vec3, v2: Vec3, penetration: PenetrationClass) -> Self {
+        Self {
+            v0,
+            v1,
+            v2,
+            penetration,
+        }
     }
 
     pub fn aabb(&self) -> Aabb {
@@ -90,6 +101,10 @@ impl Triangle {
 
     pub fn centroid(&self) -> Vec3 {
         (self.v0 + self.v1 + self.v2) * (1.0 / 3.0)
+    }
+
+    pub fn penetration(&self) -> PenetrationClass {
+        self.penetration
     }
 
     pub fn ray_intersect(&self, origin: Vec3, dir: Vec3) -> Option<(f32, f32, f32)> {
@@ -123,6 +138,28 @@ impl Triangle {
     }
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PenetrationClass {
+    Solid,
+    Penetrable,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BulletTraceHit {
+    pub distance: f32,
+    pub position: Vec3,
+    pub penetration: PenetrationClass,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PenetrationTraceResult {
+    pub first_hit: BulletTraceHit,
+    pub penetrable: bool,
+    pub penetration_depth: f32,
+}
+
 #[repr(C)]
 #[derive(Debug, Serialize, Deserialize)]
 enum BvhNode {
@@ -143,6 +180,8 @@ pub struct Bvh {
     nodes: Vec<BvhNode>,
     triangles: Vec<Triangle>,
     root: Option<usize>,
+    root_solid: Option<usize>,
+    root_penetrable: Option<usize>,
 }
 
 impl Bvh {
@@ -151,6 +190,8 @@ impl Bvh {
             nodes: Vec::new(),
             triangles: Vec::new(),
             root: None,
+            root_solid: None,
+            root_penetrable: None,
         }
     }
 
@@ -197,11 +238,56 @@ impl Bvh {
     pub fn build(&mut self) {
         if self.triangles.is_empty() {
             self.root = None;
+            self.root_solid = None;
+            self.root_penetrable = None;
             return;
         }
 
-        let mut primitives: Vec<usize> = (0..self.triangles.len()).collect();
         self.nodes.clear();
+
+        // partition triangles by penetration class
+        let mut solid_prims: Vec<usize> = self
+            .triangles
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tri)| {
+                if tri.penetration() != PenetrationClass::Penetrable {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut penet_prims: Vec<usize> = self
+            .triangles
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tri)| {
+                if tri.penetration() == PenetrationClass::Penetrable {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // build solid tree (appends nodes)
+        if !solid_prims.is_empty() {
+            self.root_solid = Some(self.build_recursive(&mut solid_prims));
+        } else {
+            self.root_solid = None;
+        }
+
+        // build penetrable tree (appends more nodes, doesn't clear)
+        if !penet_prims.is_empty() {
+            self.root_penetrable = Some(self.build_recursive(&mut penet_prims));
+        } else {
+            self.root_penetrable = None;
+        }
+
+        // build complete tree (appends more nodes)
+        let mut primitives: Vec<usize> = (0..self.triangles.len()).collect();
         self.root = Some(self.build_recursive(&mut primitives));
     }
 
@@ -264,15 +350,209 @@ impl Bvh {
     pub fn has_line_of_sight(&self, start: Vec3, end: Vec3) -> bool {
         let dir = end - start;
         let distance = dir.length();
+        if distance <= f32::EPSILON {
+            return true;
+        }
 
         let dir_norm = dir / distance;
         let inv_dir = 1.0 / dir_norm;
 
-        if let Some(root) = self.root {
+        // Use solid-only tree for faster line-of-sight checks
+        if let Some(root) = self.root_solid {
             !self.segment_intersect_node(root, start, dir_norm, inv_dir, distance)
         } else {
-            true
+            // Fallback to complete tree if solid tree doesn't exist
+            if let Some(root) = self.root {
+                !self.segment_intersect_node(root, start, dir_norm, inv_dir, distance)
+            } else {
+                true
+            }
         }
+    }
+
+    pub fn trace_bullet_path(&self, start: Vec3, end: Vec3) -> Vec<BulletTraceHit> {
+        let dir = end - start;
+        let max_t = dir.length();
+        if max_t <= f32::EPSILON {
+            return Vec::new();
+        }
+
+        let direction = dir / max_t;
+        let inv_dir = 1.0 / direction;
+        let mut hits = Vec::new();
+        if let Some(root) = self.root {
+            self.collect_segment_hits(root, start, direction, inv_dir, max_t, &mut hits);
+            hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        }
+
+        hits
+    }
+
+    pub fn trace_bullet_path_optimized(&self, start: Vec3, end: Vec3, penetration_only: bool) -> Vec<BulletTraceHit> {
+        let dir = end - start;
+        let max_t = dir.length();
+        if max_t <= f32::EPSILON {
+            return Vec::new();
+        }
+
+        let direction = dir / max_t;
+        let inv_dir = 1.0 / direction;
+        let mut hits = Vec::new();
+
+        let root = if penetration_only {
+            self.root_penetrable
+        } else {
+            self.root_solid
+        };
+
+        if let Some(root) = root {
+            self.collect_segment_hits(root, start, direction, inv_dir, max_t, &mut hits);
+            hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        }
+
+        hits
+    }
+
+    pub fn first_hit(&self, start: Vec3, end: Vec3) -> Option<BulletTraceHit> {
+        self.trace_bullet_path(start, end).into_iter().next()
+    }
+
+    pub fn first_surface_likely_penetrable(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        max_surface_thickness: f32,
+    ) -> bool {
+        let hits = self.trace_bullet_path(start, end);
+        if hits.is_empty() {
+            return false;
+        }
+
+        let first = hits[0];
+        if first.penetration == PenetrationClass::Penetrable {
+            return true;
+        }
+
+        let mut second_dist = None;
+        for hit in hits.iter().skip(1) {
+            if (hit.distance - first.distance).abs() > 0.75 {
+                second_dist = Some(hit.distance);
+                break;
+            }
+        }
+
+        let Some(second_dist) = second_dist else {
+            return false;
+        };
+
+        let surface_thickness = second_dist - first.distance;
+        surface_thickness <= max_surface_thickness
+    }
+
+    pub fn trace_penetration(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        max_surface_thickness: f32,
+    ) -> Option<PenetrationTraceResult> {
+        let hits = self.trace_bullet_path(start, end);
+        let first_hit = *hits.first()?;
+
+        const HIT_GROUP_EPSILON: f32 = 0.75;
+
+        let mut grouped_hits: Vec<BulletTraceHit> = Vec::new();
+        for hit in hits {
+            if let Some(last) = grouped_hits.last_mut()
+                && (hit.distance - last.distance).abs() <= HIT_GROUP_EPSILON
+            {
+                if last.penetration != PenetrationClass::Penetrable {
+                    continue;
+                }
+                if hit.penetration != PenetrationClass::Penetrable {
+                    *last = hit;
+                }
+                continue;
+            }
+            grouped_hits.push(hit);
+        }
+
+        if grouped_hits.is_empty() {
+            return None;
+        }
+
+        let mut furthest_penetrated_distance = first_hit.distance;
+        let mut penetrable = false;
+        let mut index = 0;
+
+        while index + 1 < grouped_hits.len() {
+            let entry_hit = grouped_hits[index];
+            let exit_hit = grouped_hits[index + 1];
+
+            let surface_thickness = exit_hit.distance - entry_hit.distance;
+            if surface_thickness > max_surface_thickness {
+                break;
+            }
+
+            penetrable = true;
+            furthest_penetrated_distance = furthest_penetrated_distance.max(exit_hit.distance);
+            index += 2;
+        }
+
+        Some(PenetrationTraceResult {
+            first_hit,
+            penetrable,
+            penetration_depth: (furthest_penetrated_distance - first_hit.distance).max(0.0),
+        })
+    }
+
+    pub fn can_penetrate_to_point(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        max_surface_thickness: f32,
+    ) -> bool {
+        let distance = end.distance(start);
+        if distance <= f32::EPSILON {
+            return true;
+        }
+
+        if self.has_line_of_sight(start, end) {
+            return true;
+        }
+
+        let Some(trace) = self.trace_penetration(start, end, max_surface_thickness) else {
+            return false;
+        };
+
+        if !trace.penetrable {
+            return false;
+        }
+
+        let furthest_penetrated = trace.first_hit.distance + trace.penetration_depth;
+        furthest_penetrated + 0.75 >= distance
+    }
+
+    pub fn can_penetrate_to_point_penetration_only(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        max_surface_thickness: f32,
+    ) -> bool {
+        let distance = end.distance(start);
+        if distance <= f32::EPSILON {
+            return true;
+        }
+
+        let Some(trace) = self.trace_penetration(start, end, max_surface_thickness) else {
+            return false;
+        };
+
+        if !trace.penetrable {
+            return false;
+        }
+
+        let furthest_penetrated = trace.first_hit.distance + trace.penetration_depth;
+        furthest_penetrated + 0.75 >= distance
     }
 
     fn segment_intersect_node(
@@ -304,6 +584,45 @@ impl Bvh {
             BvhNode::Branch { left, right, .. } => {
                 self.segment_intersect_node(*left, origin, direction, inv_dir, max_t)
                     || self.segment_intersect_node(*right, origin, direction, inv_dir, max_t)
+            }
+        }
+    }
+
+    fn collect_segment_hits(
+        &self,
+        node_idx: usize,
+        origin: Vec3,
+        direction: Vec3,
+        inv_dir: Vec3,
+        max_t: f32,
+        hits: &mut Vec<BulletTraceHit>,
+    ) {
+        let node = &self.nodes[node_idx];
+        if !node.aabb().ray_intersect(origin, inv_dir, max_t) {
+            return;
+        }
+
+        match node {
+            BvhNode::Leaf { primitives, .. } => {
+                for &idx in primitives {
+                    let Some((t, _, _)) = self.triangles[idx].ray_intersect(origin, direction)
+                    else {
+                        continue;
+                    };
+                    if !(0.0..=max_t).contains(&t) {
+                        continue;
+                    }
+                    let position = origin + direction * t;
+                    hits.push(BulletTraceHit {
+                        distance: t,
+                        position,
+                        penetration: self.triangles[idx].penetration(),
+                    });
+                }
+            }
+            BvhNode::Branch { left, right, .. } => {
+                self.collect_segment_hits(*left, origin, direction, inv_dir, max_t, hits);
+                self.collect_segment_hits(*right, origin, direction, inv_dir, max_t, hits);
             }
         }
     }

@@ -51,15 +51,38 @@ pub struct GrenadeInfo {
     pub entity: u64,
     pub position: Vec3,
     pub name: &'static str,
+    pub landing_position: Option<Vec3>,
 }
 
 impl GrenadeInfo {
     pub fn new(entity: u64, name: &'static str, cs2: &CS2) -> Self {
+        let position = Player::entity(entity).position(cs2);
+        let landing_position = Self::predict_landing(entity, cs2);
+
         Self {
             entity,
-            position: Player::entity(entity).position(cs2),
+            position,
             name,
+            landing_position,
         }
+    }
+
+    fn predict_landing(entity: u64, cs2: &CS2) -> Option<Vec3> {
+        let Some(bvh) = &cs2.bvh else {
+            return None;
+        };
+
+        let position = Player::entity(entity).position(cs2);
+        let velocity = cs2.process.read::<Vec3>(entity + cs2.offsets.pawn.velocity);
+
+        // Determine grenade type based on entity and use a generic prediction
+        // All grenades use similar physics, so we'll use HeGrenade parameters as default
+        Some(crate::cs2::features::grenade_pred::predict_grenade_path_fast(
+            position,
+            velocity,
+            crate::cs2::features::grenade_pred::GrenadeType::HeGrenade,
+            bvh,
+        ))
     }
 }
 

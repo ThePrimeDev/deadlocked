@@ -4,3 +4,4 @@ mod fov_changer;
 mod no_flash;
 pub mod rcs;
 pub mod triggerbot;
+pub mod grenade_pred;

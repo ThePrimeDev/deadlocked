@@ -55,6 +55,7 @@ impl SmokeInfo {
             entity: self.entity,
             position: self.position,
             name: "Smoke",
+            landing_position: None,
         }
     }
 }

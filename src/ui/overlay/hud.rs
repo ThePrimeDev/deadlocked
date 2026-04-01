@@ -99,6 +99,45 @@ impl App {
         );
     }
 
+    pub fn draw_penetrable_wall_indicator(&self, painter: &Painter, data: &Data) {
+        if !self.config.hud.wall_penetration_visualizer || !data.in_game {
+            return;
+        }
+
+        let text_pos = pos2(
+            data.window_size.x / 2.0 + 8.0,
+            data.window_size.y / 2.0 + self.config.hud.font_size * 2.0,
+        );
+        if data.penetrable_wall_ahead {
+            self.text(
+                painter,
+                format!(
+                    "penetrable wall {:.0}u | depth {:.0}u",
+                    data.penetrable_wall_distance, data.penetrable_wall_penetration_depth
+                ),
+                text_pos,
+                Align2::LEFT_TOP,
+                Some(self.config.hud.wall_penetration_color),
+            );
+
+            if let Some(screen_pos) = world_to_screen(&data.penetrable_wall_position, data) {
+                painter.circle_stroke(
+                    screen_pos,
+                    8.0,
+                    Stroke::new(self.config.hud.line_width, self.config.hud.wall_penetration_color),
+                );
+            }
+        } else {
+            self.text(
+                painter,
+                "wall ahead not penetrable",
+                text_pos,
+                Align2::LEFT_TOP,
+                Some(Color32::RED),
+            );
+        }
+    }
+
     fn get_current_fov(&self) -> f32 {
         (if self.config.misc.fov_changer {
             self.config.misc.desired_fov

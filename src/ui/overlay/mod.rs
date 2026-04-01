@@ -12,6 +12,7 @@ use crate::{
 mod entity;
 mod hud;
 mod player;
+mod grenade_trajectory;
 
 impl App {
     fn aimbot_config(&self, weapon: &Weapon) -> &AimbotConfig {
@@ -52,12 +53,15 @@ impl App {
             for entity in &data.entities {
                 self.draw_entity(&painter, entity, data);
             }
+
+            self.draw_local_grenade_prediction(&painter, data);
         }
 
         self.draw_bomb_timer(&painter, data);
         self.draw_fov_circle(&painter, data);
         self.draw_sniper_crosshair(&painter, data);
         self.draw_keybind_list(&painter, data);
+        self.draw_penetrable_wall_indicator(&painter, data);
 
         if data.aimbot_active {
             self.text(
@@ -130,6 +134,53 @@ impl App {
                 continue;
             }
             self.grenade_indicator(data, grenade, painter);
+        }
+    }
+
+    fn draw_local_grenade_prediction(&self, painter: &Painter, data: &Data) {
+        if !self.config.hud.grenade_trails {
+            return;
+        }
+
+        let path = &data.local_grenade_prediction_path;
+        if path.len() < 2 {
+            return;
+        }
+
+        let Some(color) = self.grenade_prediction_color(&data.weapon) else {
+            return;
+        };
+
+        let stroke = Stroke::new(self.config.hud.line_width, color);
+        for window in path.windows(2) {
+            if let [v1, v2] = window {
+                let Some(v1) = world_to_screen(v1, data) else {
+                    continue;
+                };
+                let Some(v2) = world_to_screen(v2, data) else {
+                    continue;
+                };
+                painter.line_segment([v1, v2], stroke);
+            }
+        }
+
+        if let Some(landing) = data.local_grenade_prediction_landing
+            && let Some(screen_pos) = world_to_screen(&landing, data)
+        {
+            painter.circle_filled(screen_pos, 5.0, color);
+            painter.circle_stroke(screen_pos, 5.0, Stroke::new(1.0, Color32::WHITE));
+        }
+    }
+
+    fn grenade_prediction_color(&self, weapon: &Weapon) -> Option<Color32> {
+        match weapon {
+            Weapon::Flashbang => Some(self.config.hud.flash_trail_color),
+            Weapon::HeGrenade => Some(self.config.hud.he_trail_color),
+            Weapon::Smoke => Some(self.config.hud.smoke_trail_color),
+            Weapon::Molotov => Some(self.config.hud.molotov_trail_color),
+            Weapon::Incendiary => Some(self.config.hud.incendiary_trail_color),
+            Weapon::Decoy => Some(self.config.hud.decoy_trail_color),
+            _ => None,
         }
     }
 

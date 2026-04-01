@@ -45,6 +45,7 @@ impl MolotovInfo {
             } else {
                 "Molotov"
             },
+            landing_position: None,
         }
     }
 }

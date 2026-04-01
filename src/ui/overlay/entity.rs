@@ -80,6 +80,32 @@ impl App {
                 painter.line_segment([v1, v2], stroke);
             }
         }
+
+        // Draw grenade landing position prediction
+        if let Some(landing_pos) = info.landing_position {
+            if let Some(screen_pos) = world_to_screen(&landing_pos, data) {
+                // Draw a circle at the landing position
+                painter.circle_filled(screen_pos, 5.0, trail_color);
+                painter.circle_stroke(screen_pos, 5.0, Stroke::new(1.0, Color32::WHITE));
+
+                // Draw a crosshair
+                let cross_size = 8.0;
+                painter.line_segment(
+                    [
+                        egui::pos2(screen_pos.x - cross_size, screen_pos.y),
+                        egui::pos2(screen_pos.x + cross_size, screen_pos.y),
+                    ],
+                    Stroke::new(1.0, trail_color),
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(screen_pos.x, screen_pos.y - cross_size),
+                        egui::pos2(screen_pos.x, screen_pos.y + cross_size),
+                    ],
+                    Stroke::new(1.0, trail_color),
+                );
+            }
+        }
     }
 
     fn inferno(&self, painter: &Painter, data: &Data, inferno: &InfernoInfo) {
